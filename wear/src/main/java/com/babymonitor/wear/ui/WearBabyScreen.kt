@@ -42,10 +42,25 @@ fun WearBabyScreen(
         }
         item {
             Text(
-                text = if (state.isAudioStreaming) "Transmitiendo audio..." else "En silencio",
+                text = "Umbral: ${state.soundThresholdDb} dB",
+                fontSize = 11.sp,
+                color = Color.LightGray
+            )
+        }
+        item {
+            Text(
+                text = when {
+                    state.isAudioStreaming -> "Transmitiendo audio..."
+                    !state.alertsEnabled -> "Alertas en pausa"
+                    else -> "En silencio · Config. en móvil"
+                },
                 fontSize = 11.sp,
                 textAlign = TextAlign.Center,
-                color = if (state.isAudioStreaming) Color.Yellow else Color.Gray
+                color = when {
+                    state.isAudioStreaming -> Color.Yellow
+                    !state.alertsEnabled -> Color(0xFFFFB300)
+                    else -> Color.Gray
+                }
             )
         }
         item {

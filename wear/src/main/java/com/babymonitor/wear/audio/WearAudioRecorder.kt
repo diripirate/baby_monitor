@@ -26,7 +26,11 @@ class WearAudioRecorder(
     private var audioRecord: AudioRecord? = null
     private var streamingOutputStream: OutputStream? = null
 
-    var isStreamingAudio: Boolean = false
+    @Volatile var isStreamingAudio: Boolean = false
+    @Volatile var isSoundDetectionActive: Boolean = true
+
+    val isRunning: Boolean
+        get() = isRecording
 
     fun setStreamingTarget(outputStream: OutputStream?) {
         this.streamingOutputStream = outputStream
@@ -66,7 +70,7 @@ class WearAudioRecorder(
                         val db = audioDetector.calculateDb(shortBuffer, readSamples)
                         onLevelUpdate(db)
 
-                        if (audioDetector.checkAlarm(db)) {
+                        if (isSoundDetectionActive && audioDetector.checkAlarm(db)) {
                             onAlarmTriggered()
                         }
 

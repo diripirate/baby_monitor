@@ -16,9 +16,13 @@ import java.io.InputStream
 class AudioTrackPlayer {
     private var audioTrack: AudioTrack? = null
     private var playbackJob: Job? = null
-    private var isPlaying = false
+    @Volatile private var isPlaying = false
 
-    fun startPlayback(inputStream: InputStream, scope: CoroutineScope) {
+    fun startPlayback(
+        inputStream: InputStream,
+        scope: CoroutineScope,
+        onPlaybackStopped: (() -> Unit)? = null
+    ) {
         if (isPlaying) stopPlayback()
 
         val minBufferSize = AudioTrack.getMinBufferSize(
@@ -59,7 +63,12 @@ class AudioTrackPlayer {
             } catch (e: Exception) {
                 Log.e("AudioTrackPlayer", "Error during audio playback", e)
             } finally {
-                stopPlayback()
+                try {
+                    inputStream.close()
+                } catch (_: Exception) {
+                }
+                releaseAudioTrack()
+                onPlaybackStopped?.invoke()
             }
         }
     }
@@ -68,6 +77,11 @@ class AudioTrackPlayer {
         isPlaying = false
         playbackJob?.cancel()
         playbackJob = null
+        releaseAudioTrack()
+    }
+
+    private fun releaseAudioTrack() {
+        isPlaying = false
         try {
             audioTrack?.stop()
             audioTrack?.release()

@@ -6,27 +6,33 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.babymonitor.core.model.DeviceRole
 import com.babymonitor.core.protocol.ProtocolConstants
 import com.babymonitor.mobile.MainActivity
-import com.babymonitor.mobile.audio.AudioTrackPlayer
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.io.InputStream
 
 class MobileWearableListenerService : WearableListenerService() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO)
-    private val audioPlayer = AudioTrackPlayer()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    companion object {
+        @Volatile var pendingAudioInputStream: InputStream? = null
+    }
 
     override fun onMessageReceived(messageEvent: MessageEvent) {
         val path = messageEvent.path
         val data = String(messageEvent.data)
-        Log.d("MobileWearableListener", "Message received: $path, data: $data")
+        Log.d("MobileWearableListener", "Message received: $path")
 
         when (path) {
             ProtocolConstants.PATH_ALERT_SOUND -> {
@@ -35,26 +41,42 @@ class MobileWearableListenerService : WearableListenerService() {
             ProtocolConstants.PATH_ALERT_MOTION -> {
                 showAlarmNotification("¡Movimiento detectado!", "Se ha detectado movimiento en la cuna")
             }
+            // Watch (PARENT) asking mobile (BABY) to start/stop live audio stream
             ProtocolConstants.PATH_CMD_START_AUDIO -> {
-                // Watch (in BABY mode) is being asked by the phone parent to stream mic
-                sendServiceAction(BabyMonitorMobileService.ACTION_TOGGLE_LISTEN)
+                sendServiceAction(BabyMonitorMobileService.ACTION_START_AUDIO_STREAM)
             }
             ProtocolConstants.PATH_CMD_STOP_AUDIO -> {
-                sendServiceAction(BabyMonitorMobileService.ACTION_TOGGLE_LISTEN)
+                sendServiceAction(BabyMonitorMobileService.ACTION_STOP_AUDIO_STREAM)
             }
-            // ── Video streaming: watch (PARENT) asking mobile (BABY) to open video feed ──
+            // Watch (PARENT) asking mobile (BABY) to open/close live video feed
             ProtocolConstants.PATH_CMD_START_VIDEO -> {
                 sendServiceAction(BabyMonitorMobileService.ACTION_START_VIDEO_STREAM)
             }
             ProtocolConstants.PATH_CMD_STOP_VIDEO -> {
                 sendServiceAction(BabyMonitorMobileService.ACTION_STOP_VIDEO_STREAM)
             }
-            // ── Remote controls sent from watch to mobile ──
+            // Remote controls sent from watch to mobile
             ProtocolConstants.PATH_CMD_TOGGLE_TORCH -> {
                 sendServiceAction(BabyMonitorMobileService.ACTION_TOGGLE_TORCH)
             }
             ProtocolConstants.PATH_CMD_SWITCH_CAMERA -> {
                 sendServiceAction(BabyMonitorMobileService.ACTION_SWITCH_CAMERA)
+            }
+            // Remote configuration sent from watch (PARENT) to mobile (BABY)
+            ProtocolConstants.PATH_CONFIG_SYNC -> {
+                sendServiceAction(BabyMonitorMobileService.ACTION_UPDATE_CONFIG) {
+                    putExtra(BabyMonitorMobileService.EXTRA_CONFIG_BYTES, messageEvent.data)
+                    putExtra(BabyMonitorMobileService.EXTRA_FROM_REMOTE, true)
+                }
+            }
+            // Telemetry & config snapshot sent from watch (BABY) to mobile (PARENT)
+            ProtocolConstants.PATH_STATUS_TELEMETRY -> {
+                sendServiceAction(BabyMonitorMobileService.ACTION_TELEMETRY_RECEIVED) {
+                    putExtra(BabyMonitorMobileService.EXTRA_TELEMETRY_BYTES, messageEvent.data)
+                }
+            }
+            ProtocolConstants.PATH_CMD_REQUEST_SYNC -> {
+                sendServiceAction(BabyMonitorMobileService.ACTION_REQUEST_SYNC)
             }
             ProtocolConstants.PATH_CMD_EXIT -> {
                 sendServiceAction(BabyMonitorMobileService.ACTION_STOP_SERVICE)
@@ -64,14 +86,13 @@ class MobileWearableListenerService : WearableListenerService() {
 
     override fun onChannelOpened(channel: ChannelClient.Channel) {
         Log.d("MobileWearableListener", "Channel opened: ${channel.path}")
-        // The mobile only receives incoming audio from the watch (BABY mode).
-        // Video channels are opened BY the mobile toward the watch, not the other way around.
         if (channel.path == ProtocolConstants.CHANNEL_AUDIO) {
             serviceScope.launch {
                 try {
                     val inputStream = Wearable.getChannelClient(this@MobileWearableListenerService)
                         .getInputStream(channel).await()
-                    audioPlayer.startPlayback(inputStream, serviceScope)
+                    pendingAudioInputStream = inputStream
+                    sendServiceAction(BabyMonitorMobileService.ACTION_AUDIO_STREAM_READY)
                 } catch (e: Exception) {
                     Log.e("MobileWearableListener", "Error reading audio channel stream", e)
                 }
@@ -79,11 +100,20 @@ class MobileWearableListenerService : WearableListenerService() {
         }
     }
 
-    private fun sendServiceAction(actionName: String) {
+    private fun sendServiceAction(actionName: String, configure: Intent.() -> Unit = {}) {
+        if (BabyMonitorMobileService.activeRole == DeviceRole.UNSELECTED) {
+            Log.d("MobileWearableListener", "Ignoring $actionName because mobile service is inactive")
+            return
+        }
         val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
             action = actionName
+            configure()
         }
-        startService(intent)
+        try {
+            startService(intent)
+        } catch (e: IllegalStateException) {
+            Log.w("MobileWearableListener", "Could not forward $actionName to mobile service", e)
+        }
     }
 
     private fun showAlarmNotification(title: String, message: String) {
@@ -109,7 +139,7 @@ class MobileWearableListenerService : WearableListenerService() {
     }
 
     override fun onDestroy() {
-        audioPlayer.stopPlayback()
+        serviceScope.cancel()
         super.onDestroy()
     }
 }

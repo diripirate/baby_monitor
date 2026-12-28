@@ -10,6 +10,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.babymonitor.core.model.DeviceRole
 import com.babymonitor.core.protocol.ProtocolConstants
 import com.babymonitor.wear.MainActivity
 import com.google.android.gms.wearable.ChannelClient
@@ -18,13 +19,15 @@ import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.io.InputStream
 
 class WearListenerService : WearableListenerService() {
 
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     companion object {
         // Streams delivered by the Wearable channel callback must be passed
@@ -37,7 +40,7 @@ class WearListenerService : WearableListenerService() {
     override fun onMessageReceived(messageEvent: MessageEvent) {
         val path = messageEvent.path
         val data = String(messageEvent.data)
-        Log.d("WearListenerService", "Watch received: $path, data: $data")
+        Log.d("WearListenerService", "Watch received: $path")
 
         when (path) {
             ProtocolConstants.PATH_ALERT_SOUND -> {
@@ -54,6 +57,20 @@ class WearListenerService : WearableListenerService() {
             ProtocolConstants.PATH_CMD_STOP_AUDIO -> {
                 startServiceWithAction(BabyMonitorWearService.ACTION_STOP_AUDIO_STREAM)
             }
+            ProtocolConstants.PATH_CONFIG_SYNC -> {
+                startServiceWithAction(BabyMonitorWearService.ACTION_UPDATE_CONFIG) {
+                    putExtra(BabyMonitorWearService.EXTRA_CONFIG_BYTES, messageEvent.data)
+                    putExtra(BabyMonitorWearService.EXTRA_FROM_REMOTE, true)
+                }
+            }
+            ProtocolConstants.PATH_STATUS_TELEMETRY -> {
+                startServiceWithAction(BabyMonitorWearService.ACTION_TELEMETRY_RECEIVED) {
+                    putExtra(BabyMonitorWearService.EXTRA_TELEMETRY_BYTES, messageEvent.data)
+                }
+            }
+            ProtocolConstants.PATH_CMD_REQUEST_SYNC -> {
+                startServiceWithAction(BabyMonitorWearService.ACTION_REQUEST_SYNC)
+            }
             ProtocolConstants.PATH_CMD_EXIT -> {
                 startServiceWithAction(BabyMonitorWearService.ACTION_STOP_SERVICE)
             }
@@ -69,12 +86,10 @@ class WearListenerService : WearableListenerService() {
 
                 when (channel.path) {
                     ProtocolConstants.CHANNEL_AUDIO -> {
-                        // Store stream so BabyMonitorWearService can retrieve it
                         pendingAudioInputStream = inputStream
                         startServiceWithAction(BabyMonitorWearService.ACTION_AUDIO_STREAM_READY)
                     }
                     ProtocolConstants.CHANNEL_VIDEO -> {
-                        // Store stream so BabyMonitorWearService can retrieve it
                         pendingVideoInputStream = inputStream
                         startServiceWithAction(BabyMonitorWearService.ACTION_VIDEO_STREAM_READY)
                     }
@@ -85,11 +100,20 @@ class WearListenerService : WearableListenerService() {
         }
     }
 
-    private fun startServiceWithAction(action: String) {
+    private fun startServiceWithAction(action: String, configure: Intent.() -> Unit = {}) {
+        if (BabyMonitorWearService.activeRole == DeviceRole.UNSELECTED) {
+            Log.d("WearListenerService", "Ignoring $action because wear service is inactive")
+            return
+        }
         val intent = Intent(this, BabyMonitorWearService::class.java).apply {
             this.action = action
+            configure()
         }
-        startService(intent)
+        try {
+            startService(intent)
+        } catch (e: IllegalStateException) {
+            Log.w("WearListenerService", "Could not forward $action to wear service", e)
+        }
     }
 
     private fun vibrateWatch() {
@@ -116,7 +140,7 @@ class WearListenerService : WearableListenerService() {
             this, 0, openAppIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val notification = androidx.core.app.NotificationCompat.Builder(this, ProtocolConstants.CHANNEL_ID_ALARM)
+        val notification = NotificationCompat.Builder(this, ProtocolConstants.CHANNEL_ID_ALARM)
             .setContentTitle(title)
             .setContentText(message)
             .setSmallIcon(android.R.drawable.stat_notify_error)
@@ -127,5 +151,10 @@ class WearListenerService : WearableListenerService() {
             .build()
 
         notificationManager.notify(ProtocolConstants.NOTIFICATION_ID_ALARM, notification)
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 }

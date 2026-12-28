@@ -15,6 +15,8 @@ import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.TimeText
 import com.babymonitor.core.model.DeviceRole
+import com.babymonitor.core.model.RemoteConfig
+import com.babymonitor.core.protocol.ProtocolCodec
 import com.babymonitor.wear.service.BabyMonitorWearService
 import com.babymonitor.wear.ui.WearBabyScreen
 import com.babymonitor.wear.ui.WearParentScreen
@@ -108,6 +110,9 @@ class MainActivity : ComponentActivity() {
                                 onSwitchCamera = {
                                     sendServiceAction(BabyMonitorWearService.ACTION_SWITCH_CAMERA)
                                 },
+                                onConfigChange = { config ->
+                                    sendConfigUpdate(config)
+                                },
                                 onExit = {
                                     stopWearService()
                                     currentRole = DeviceRole.UNSELECTED
@@ -137,15 +142,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopWearService() {
-        val intent = Intent(this, BabyMonitorWearService::class.java).apply {
-            action = BabyMonitorWearService.ACTION_STOP_SERVICE
-        }
-        startService(intent)
+        sendServiceAction(BabyMonitorWearService.ACTION_STOP_SERVICE)
     }
 
     private fun sendServiceAction(actionName: String) {
         val intent = Intent(this, BabyMonitorWearService::class.java).apply {
             action = actionName
+        }
+        startService(intent)
+    }
+
+    private fun sendConfigUpdate(config: RemoteConfig) {
+        val intent = Intent(this, BabyMonitorWearService::class.java).apply {
+            action = BabyMonitorWearService.ACTION_UPDATE_CONFIG
+            putExtra(BabyMonitorWearService.EXTRA_CONFIG_BYTES, ProtocolCodec.encodeConfig(config))
+            putExtra(BabyMonitorWearService.EXTRA_FROM_REMOTE, false)
         }
         startService(intent)
     }

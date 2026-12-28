@@ -19,7 +19,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.babymonitor.core.model.DeviceRole
-import com.babymonitor.core.model.MonitoringType
+import com.babymonitor.core.model.RemoteConfig
+import com.babymonitor.core.protocol.ProtocolCodec
 import com.babymonitor.mobile.service.BabyMonitorMobileService
 import com.babymonitor.mobile.ui.BabyScreen
 import com.babymonitor.mobile.ui.ParentScreen
@@ -86,23 +87,14 @@ class MainActivity : ComponentActivity() {
                         DeviceRole.BABY -> {
                             BabyScreen(
                                 state = state,
-                                onThresholdChange = { soundDb, motionPercent, type ->
-                                    val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
-                                        action = "ACTION_UPDATE_CONFIG"
-                                    }
-                                    startService(intent)
+                                onConfigChange = { config ->
+                                    sendConfigUpdate(config)
                                 },
                                 onToggleTorch = {
-                                    val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
-                                        action = "ACTION_TOGGLE_TORCH"
-                                    }
-                                    startService(intent)
+                                    sendServiceAction(BabyMonitorMobileService.ACTION_TOGGLE_TORCH)
                                 },
                                 onSwitchCamera = {
-                                    val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
-                                        action = "ACTION_SWITCH_CAMERA"
-                                    }
-                                    startService(intent)
+                                    sendServiceAction(BabyMonitorMobileService.ACTION_SWITCH_CAMERA)
                                 },
                                 onExit = {
                                     stopMonitoringService()
@@ -114,10 +106,16 @@ class MainActivity : ComponentActivity() {
                             ParentScreen(
                                 state = state,
                                 onToggleListen = {
-                                    val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
-                                        action = BabyMonitorMobileService.ACTION_TOGGLE_LISTEN
-                                    }
-                                    startService(intent)
+                                    sendServiceAction(BabyMonitorMobileService.ACTION_TOGGLE_LISTEN)
+                                },
+                                onConfigChange = { config ->
+                                    sendConfigUpdate(config)
+                                },
+                                onToggleTorch = {
+                                    sendServiceAction(BabyMonitorMobileService.ACTION_TOGGLE_TORCH)
+                                },
+                                onSwitchCamera = {
+                                    sendServiceAction(BabyMonitorMobileService.ACTION_SWITCH_CAMERA)
                                 },
                                 onExit = {
                                     stopMonitoringService()
@@ -148,8 +146,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopMonitoringService() {
+        sendServiceAction(BabyMonitorMobileService.ACTION_STOP_SERVICE)
+    }
+
+    private fun sendServiceAction(actionName: String) {
         val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
-            action = BabyMonitorMobileService.ACTION_STOP_SERVICE
+            action = actionName
+        }
+        startService(intent)
+    }
+
+    private fun sendConfigUpdate(config: RemoteConfig) {
+        val intent = Intent(this, BabyMonitorMobileService::class.java).apply {
+            action = BabyMonitorMobileService.ACTION_UPDATE_CONFIG
+            putExtra(BabyMonitorMobileService.EXTRA_CONFIG_BYTES, ProtocolCodec.encodeConfig(config))
+            putExtra(BabyMonitorMobileService.EXTRA_FROM_REMOTE, false)
         }
         startService(intent)
     }

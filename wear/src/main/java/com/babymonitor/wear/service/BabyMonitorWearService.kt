@@ -1,6 +1,5 @@
 package com.babymonitor.wear.service
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,28 +9,40 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.os.*
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.babymonitor.core.detection.AudioLevelDetector
 import com.babymonitor.core.model.DeviceRole
 import com.babymonitor.core.model.MonitoringState
+import com.babymonitor.core.model.MonitoringType
+import com.babymonitor.core.model.RemoteConfig
+import com.babymonitor.core.protocol.ProtocolCodec
 import com.babymonitor.core.protocol.ProtocolConstants
 import com.babymonitor.wear.MainActivity
 import com.babymonitor.wear.audio.WearAudioPlayer
 import com.babymonitor.wear.audio.WearAudioRecorder
 import com.babymonitor.wear.communication.WearManager
 import com.google.android.gms.wearable.ChannelClient
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.InputStream
 import java.nio.ByteBuffer
 
 class BabyMonitorWearService : Service() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.Main + Job())
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var wearManager: WearManager
 
@@ -41,7 +52,14 @@ class BabyMonitorWearService : Service() {
 
     private var activeAudioChannel: ChannelClient.Channel? = null
     private var videoJob: Job? = null
+    private var telemetryJob: Job? = null
     private var videoWatchRequested = false
+
+    // Sync tracking to prevent stale telemetry from overwriting recent parent edits
+    private var localConfigSequence = 0L
+    private var pendingConfigId = 0L
+    private var lastConfigSentAtMs = 0L
+    private var lastAppliedConfigId = 0L
 
     companion object {
         const val ACTION_START_BABY_MODE = "action_start_baby_mode"
@@ -51,14 +69,26 @@ class BabyMonitorWearService : Service() {
         const val ACTION_TOGGLE_VIDEO = "action_toggle_video"
         const val ACTION_TOGGLE_TORCH = "action_toggle_torch"
         const val ACTION_SWITCH_CAMERA = "action_switch_camera"
+        const val ACTION_UPDATE_CONFIG = "action_update_config"
+        const val ACTION_TELEMETRY_RECEIVED = "action_telemetry_received"
+        const val ACTION_REQUEST_SYNC = "action_request_sync"
         // Fired by WearListenerService when a channel InputStream is ready
         const val ACTION_AUDIO_STREAM_READY = "action_audio_stream_ready"
         const val ACTION_VIDEO_STREAM_READY = "action_video_stream_ready"
         // Fired by WearListenerService in response to phone messages
         const val ACTION_START_AUDIO_STREAM = "action_start_audio_stream"
         const val ACTION_STOP_AUDIO_STREAM = "action_stop_audio_stream"
+
+        const val EXTRA_CONFIG_BYTES = "extra_config_bytes"
+        const val EXTRA_FROM_REMOTE = "extra_from_remote"
+        const val EXTRA_TELEMETRY_BYTES = "extra_telemetry_bytes"
+
         private const val PREFS_NAME = "baby_monitor_wear_service"
         private const val PREF_ACTIVE_ROLE = "active_role"
+        private const val PREF_SOUND_THRESHOLD = "sound_threshold_db"
+        private const val PREF_ALERTS_ENABLED = "alerts_enabled"
+        private const val PREF_AUTO_STREAM_AUDIO = "auto_stream_audio"
+        private const val PENDING_CONFIG_TIMEOUT_MS = 2500L
 
         private val _monitoringState = MutableStateFlow(MonitoringState())
         val monitoringState = _monitoringState.asStateFlow()
@@ -73,7 +103,8 @@ class BabyMonitorWearService : Service() {
     override fun onCreate() {
         super.onCreate()
         wearManager = WearManager(this)
-        audioDetector = AudioLevelDetector(thresholdDb = _monitoringState.value.soundThresholdDb)
+        val savedConfig = loadSavedBabyConfig()
+        audioDetector = AudioLevelDetector(thresholdDb = savedConfig.soundThresholdDb)
         audioPlayer = WearAudioPlayer()
 
         audioRecorder = WearAudioRecorder(
@@ -103,7 +134,7 @@ class BabyMonitorWearService : Service() {
             return START_STICKY
         }
 
-        when (intent?.action) {
+        when (intent.action) {
             ACTION_START_BABY_MODE -> startBabyMode()
             ACTION_START_PARENT_MODE -> startParentMode()
             ACTION_STOP_SERVICE -> stopMonitoring()
@@ -111,11 +142,37 @@ class BabyMonitorWearService : Service() {
             ACTION_TOGGLE_VIDEO -> toggleVideoWatching()
             ACTION_TOGGLE_TORCH -> toggleRemoteTorch()
             ACTION_SWITCH_CAMERA -> switchRemoteCamera()
+            ACTION_UPDATE_CONFIG -> {
+                val bytes = intent.getByteArrayExtra(EXTRA_CONFIG_BYTES)
+                val fromRemote = intent.getBooleanExtra(EXTRA_FROM_REMOTE, false)
+                if (bytes != null) {
+                    val config = ProtocolCodec.decodeConfig(bytes, _monitoringState.value.toRemoteConfig())
+                    applyConfigUpdate(config, fromRemote)
+                }
+            }
+            ACTION_TELEMETRY_RECEIVED -> {
+                val bytes = intent.getByteArrayExtra(EXTRA_TELEMETRY_BYTES)
+                if (bytes != null) {
+                    handleTelemetryReceived(bytes)
+                }
+            }
+            ACTION_REQUEST_SYNC -> {
+                if (activeRole == DeviceRole.BABY) {
+                    pushTelemetryNow()
+                }
+            }
             // Triggered by WearListenerService when a channel is ready with an InputStream
             ACTION_AUDIO_STREAM_READY -> {
                 val stream = WearListenerService.pendingAudioInputStream
                 WearListenerService.pendingAudioInputStream = null
-                if (stream != null) onAudioStreamReceived(stream)
+                if (stream != null && activeRole == DeviceRole.PARENT) {
+                    onAudioStreamReceived(stream)
+                } else {
+                    try {
+                        stream?.close()
+                    } catch (_: Exception) {
+                    }
+                }
             }
             ACTION_VIDEO_STREAM_READY -> {
                 val stream = WearListenerService.pendingVideoInputStream
@@ -144,9 +201,30 @@ class BabyMonitorWearService : Service() {
             .putString(PREF_ACTIVE_ROLE, activeRole.name)
             .apply()
         videoWatchRequested = false
-        _monitoringState.update { it.copy(isRunning = true, isVideoStreaming = false) }
-        startForegroundNotification("Reloj en Habitación", "Detectando sonido...")
+
+        val savedConfig = loadSavedBabyConfig()
+        audioDetector.thresholdDb = savedConfig.soundThresholdDb
+        audioRecorder.isSoundDetectionActive = savedConfig.alertsEnabled
+
+        _monitoringState.update {
+            it.copy(
+                isRunning = true,
+                isAudioStreaming = false,
+                isVideoStreaming = false,
+                currentDb = 0,
+                currentMotionPercent = 0,
+                soundThresholdDb = savedConfig.soundThresholdDb,
+                monitoringType = MonitoringType.SOUND_ONLY,
+                alertsEnabled = savedConfig.alertsEnabled,
+                autoStreamAudioOnAlarm = savedConfig.autoStreamAudioOnAlarm,
+                isBlackScreenEnabled = false,
+                babyHasCamera = false
+            )
+        }
+        startForegroundNotification("Reloj en Habitación", buildBabyNotificationText())
         audioRecorder.start(serviceScope)
+        startTelemetryTicker()
+        pushTelemetryNow()
     }
 
     private fun startParentMode() {
@@ -155,30 +233,67 @@ class BabyMonitorWearService : Service() {
             .putString(PREF_ACTIVE_ROLE, activeRole.name)
             .apply()
         videoWatchRequested = false
-        _monitoringState.update { it.copy(isRunning = true, isVideoStreaming = false) }
+        pendingConfigId = 0L
+        lastConfigSentAtMs = 0L
+        telemetryJob?.cancel()
+        telemetryJob = null
+
+        _monitoringState.update {
+            it.copy(
+                isRunning = true,
+                isAudioStreaming = false,
+                isVideoStreaming = false,
+                currentDb = 0,
+                currentMotionPercent = 0,
+                babyHasCamera = true,
+                isRemoteConnected = false
+            )
+        }
         startForegroundNotification("Modo Receptor Reloj", "Vigilando al bebé...")
+        serviceScope.launch {
+            wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_REQUEST_SYNC)
+        }
     }
 
     private fun handleWatchBabyAlarm() {
+        if (activeRole != DeviceRole.BABY) return
+        val state = _monitoringState.value
+        if (!state.alertsEnabled) return
+
         serviceScope.launch {
             wearManager.sendMessageToPhone(
                 ProtocolConstants.PATH_ALERT_SOUND,
                 _monitoringState.value.currentDb.toString().toByteArray()
             )
-            // Stream audio immediately upon alarm
-            startAudioStreamingToPhone()
+            if (_monitoringState.value.autoStreamAudioOnAlarm && !_monitoringState.value.isAudioStreaming) {
+                startAudioStreamingToPhone()
+            }
         }
     }
 
     fun startAudioStreamingToPhone() {
+        if (activeRole != DeviceRole.BABY) return
+        if (activeAudioChannel != null && audioRecorder.isStreamingAudio) return
+
+        if (!audioRecorder.isRunning) {
+            audioRecorder.isSoundDetectionActive = _monitoringState.value.alertsEnabled
+            audioRecorder.start(serviceScope)
+        }
+
         serviceScope.launch {
             val channel = wearManager.openStreamChannel(ProtocolConstants.CHANNEL_AUDIO)
             if (channel != null) {
-                activeAudioChannel = channel
                 val out = wearManager.getChannelOutputStream(channel)
+                if (out == null || activeRole != DeviceRole.BABY) {
+                    wearManager.closeChannel(channel)
+                    return@launch
+                }
+                activeAudioChannel?.let { wearManager.closeChannel(it) }
+                activeAudioChannel = channel
                 audioRecorder.setStreamingTarget(out)
                 audioRecorder.isStreamingAudio = true
                 _monitoringState.update { it.copy(isAudioStreaming = true) }
+                pushTelemetryNow()
             }
         }
     }
@@ -189,6 +304,9 @@ class BabyMonitorWearService : Service() {
         activeAudioChannel?.let { wearManager.closeChannel(it) }
         activeAudioChannel = null
         _monitoringState.update { it.copy(isAudioStreaming = false) }
+        if (activeRole == DeviceRole.BABY) {
+            pushTelemetryNow()
+        }
     }
 
     private fun toggleAudioListening() {
@@ -211,16 +329,24 @@ class BabyMonitorWearService : Service() {
         val currentlyWatching = _monitoringState.value.isVideoStreaming
         serviceScope.launch {
             if (currentlyWatching) {
-                videoWatchRequested = false
-                wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_STOP_VIDEO)
-                videoJob?.cancel()
-                videoJob = null
-                _latestVideoFrame.value = null
-                _monitoringState.update { it.copy(isVideoStreaming = false) }
+                stopLocalVideoWatch(notifyPhone = true)
             } else {
                 videoWatchRequested = true
                 wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_START_VIDEO)
                 _monitoringState.update { it.copy(isVideoStreaming = true) }
+            }
+        }
+    }
+
+    private fun stopLocalVideoWatch(notifyPhone: Boolean) {
+        videoWatchRequested = false
+        videoJob?.cancel()
+        videoJob = null
+        _latestVideoFrame.value = null
+        _monitoringState.update { it.copy(isVideoStreaming = false) }
+        if (notifyPhone) {
+            serviceScope.launch {
+                wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_STOP_VIDEO)
             }
         }
     }
@@ -254,15 +380,28 @@ class BabyMonitorWearService : Service() {
                 }
             } catch (e: Exception) {
                 Log.e("BabyMonitorWearService", "Error decoding video stream", e)
+            } finally {
+                try {
+                    inputStream.close()
+                } catch (_: Exception) {
+                }
+                if (!videoWatchRequested || !isActive) {
+                    _latestVideoFrame.value = null
+                    _monitoringState.update { it.copy(isVideoStreaming = false) }
+                }
             }
         }
     }
 
     fun onAudioStreamReceived(inputStream: InputStream) {
-        audioPlayer.startPlayback(inputStream, serviceScope)
+        _monitoringState.update { it.copy(isAudioStreaming = true) }
+        audioPlayer.startPlayback(inputStream, serviceScope) {
+            _monitoringState.update { it.copy(isAudioStreaming = false) }
+        }
     }
 
     private fun toggleRemoteTorch() {
+        if (activeRole != DeviceRole.PARENT) return
         serviceScope.launch {
             wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_TOGGLE_TORCH)
             _monitoringState.update { it.copy(isTorchOn = !it.isTorchOn) }
@@ -270,16 +409,190 @@ class BabyMonitorWearService : Service() {
     }
 
     private fun switchRemoteCamera() {
+        if (activeRole != DeviceRole.PARENT) return
         serviceScope.launch {
             wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_SWITCH_CAMERA)
-            _monitoringState.update { it.copy(isBackCamera = !it.isBackCamera) }
+            _monitoringState.update {
+                val nextBack = !it.isBackCamera
+                it.copy(
+                    isBackCamera = nextBack,
+                    isTorchOn = if (!nextBack) false else it.isTorchOn
+                )
+            }
         }
     }
 
-    fun stopMonitoring() {
-        serviceScope.launch {
-            wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_EXIT)
+    private fun applyConfigUpdate(rawConfig: RemoteConfig, fromRemote: Boolean) {
+        val config = rawConfig.normalized()
+        when (activeRole) {
+            DeviceRole.BABY -> {
+                if (fromRemote && config.configId > 0L) {
+                    lastAppliedConfigId = config.configId
+                }
+                // Wear OS watch in baby mode has microphone only
+                val watchConfig = config.copy(
+                    monitoringType = MonitoringType.SOUND_ONLY,
+                    isBlackScreenEnabled = false
+                )
+                audioDetector.thresholdDb = watchConfig.soundThresholdDb
+                audioRecorder.isSoundDetectionActive = watchConfig.alertsEnabled
+                saveBabyConfig(watchConfig)
+
+                _monitoringState.update {
+                    it.copy(
+                        soundThresholdDb = watchConfig.soundThresholdDb,
+                        monitoringType = MonitoringType.SOUND_ONLY,
+                        alertsEnabled = watchConfig.alertsEnabled,
+                        autoStreamAudioOnAlarm = watchConfig.autoStreamAudioOnAlarm,
+                        isBlackScreenEnabled = false,
+                        babyHasCamera = false
+                    )
+                }
+                startForegroundNotification("Reloj en Habitación", buildBabyNotificationText())
+                pushTelemetryNow()
+            }
+            DeviceRole.PARENT -> {
+                if (fromRemote) return
+                val previousType = _monitoringState.value.monitoringType
+                val nextId = ++localConfigSequence
+                pendingConfigId = nextId
+                lastConfigSentAtMs = System.currentTimeMillis()
+
+                val outgoing = config.copy(configId = nextId).normalized()
+                _monitoringState.update {
+                    it.copy(
+                        soundThresholdDb = outgoing.soundThresholdDb,
+                        motionThresholdPercent = outgoing.motionThresholdPercent,
+                        monitoringType = outgoing.monitoringType,
+                        alertsEnabled = outgoing.alertsEnabled,
+                        autoStreamAudioOnAlarm = outgoing.autoStreamAudioOnAlarm,
+                        isBlackScreenEnabled = outgoing.isBlackScreenEnabled
+                    )
+                }
+
+                // Cleanly close local streams that are disabled by a mode switch
+                if (previousType != outgoing.monitoringType) {
+                    if (outgoing.monitoringType == MonitoringType.SOUND_ONLY && _monitoringState.value.isVideoStreaming) {
+                        stopLocalVideoWatch(notifyPhone = false)
+                    } else if (outgoing.monitoringType == MonitoringType.MOTION_ONLY && _monitoringState.value.isAudioStreaming) {
+                        audioPlayer.stopPlayback()
+                        _monitoringState.update { it.copy(isAudioStreaming = false) }
+                    }
+                }
+
+                serviceScope.launch {
+                    wearManager.sendMessageToPhone(
+                        ProtocolConstants.PATH_CONFIG_SYNC,
+                        ProtocolCodec.encodeConfig(outgoing)
+                    )
+                }
+            }
+            DeviceRole.UNSELECTED -> Unit
         }
+    }
+
+    private fun handleTelemetryReceived(bytes: ByteArray) {
+        if (activeRole != DeviceRole.PARENT) return
+        val current = _monitoringState.value
+        val telemetry = ProtocolCodec.decodeTelemetry(
+            bytes,
+            current.toTelemetryPayload(babyHasCamera = current.babyHasCamera)
+        )
+        val now = System.currentTimeMillis()
+        val acceptConfigFields = pendingConfigId == 0L ||
+            telemetry.appliedConfigId == pendingConfigId ||
+            (now - lastConfigSentAtMs) > PENDING_CONFIG_TIMEOUT_MS
+
+        if (pendingConfigId != 0L && (telemetry.appliedConfigId == pendingConfigId || (now - lastConfigSentAtMs) > PENDING_CONFIG_TIMEOUT_MS)) {
+            pendingConfigId = 0L
+        }
+
+        _monitoringState.update { state ->
+            state.copy(
+                currentDb = telemetry.currentDb,
+                currentMotionPercent = telemetry.currentMotionPercent,
+                isTorchOn = telemetry.isTorchOn,
+                isBackCamera = telemetry.isBackCamera,
+                babyHasCamera = telemetry.babyHasCamera,
+                isRemoteConnected = true,
+                soundThresholdDb = if (acceptConfigFields) telemetry.soundThresholdDb else state.soundThresholdDb,
+                motionThresholdPercent = if (acceptConfigFields) telemetry.motionThresholdPercent else state.motionThresholdPercent,
+                monitoringType = if (acceptConfigFields) telemetry.monitoringType else state.monitoringType,
+                alertsEnabled = if (acceptConfigFields) telemetry.alertsEnabled else state.alertsEnabled,
+                autoStreamAudioOnAlarm = if (acceptConfigFields) telemetry.autoStreamAudioOnAlarm else state.autoStreamAudioOnAlarm,
+                isBlackScreenEnabled = if (acceptConfigFields) telemetry.isBlackScreenEnabled else state.isBlackScreenEnabled
+            )
+        }
+    }
+
+    private fun startTelemetryTicker() {
+        telemetryJob?.cancel()
+        telemetryJob = serviceScope.launch {
+            while (isActive && activeRole == DeviceRole.BABY) {
+                delay(ProtocolConstants.TELEMETRY_INTERVAL_MS)
+                sendTelemetrySnapshot()
+            }
+        }
+    }
+
+    private fun pushTelemetryNow() {
+        if (activeRole != DeviceRole.BABY) return
+        serviceScope.launch {
+            sendTelemetrySnapshot()
+        }
+    }
+
+    private suspend fun sendTelemetrySnapshot() {
+        if (activeRole != DeviceRole.BABY) return
+        val payload = _monitoringState.value.toTelemetryPayload(
+            babyHasCamera = false,
+            appliedConfigId = lastAppliedConfigId
+        )
+        wearManager.sendMessageToPhone(
+            ProtocolConstants.PATH_STATUS_TELEMETRY,
+            ProtocolCodec.encodeTelemetry(payload)
+        )
+    }
+
+    private fun buildBabyNotificationText(): String {
+        val state = _monitoringState.value
+        return if (!state.alertsEnabled) {
+            "Alertas en pausa"
+        } else {
+            "Detectando sonido (umbral ${state.soundThresholdDb} dB)"
+        }
+    }
+
+    private fun loadSavedBabyConfig(): RemoteConfig {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        return RemoteConfig(
+            soundThresholdDb = prefs.getInt(PREF_SOUND_THRESHOLD, ProtocolConstants.DEFAULT_SOUND_THRESHOLD_DB),
+            monitoringType = MonitoringType.SOUND_ONLY,
+            alertsEnabled = prefs.getBoolean(PREF_ALERTS_ENABLED, true),
+            autoStreamAudioOnAlarm = prefs.getBoolean(PREF_AUTO_STREAM_AUDIO, true),
+            isBlackScreenEnabled = false
+        ).normalized()
+    }
+
+    private fun saveBabyConfig(config: RemoteConfig) {
+        val normalized = config.normalized()
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putInt(PREF_SOUND_THRESHOLD, normalized.soundThresholdDb)
+            .putBoolean(PREF_ALERTS_ENABLED, normalized.alertsEnabled)
+            .putBoolean(PREF_AUTO_STREAM_AUDIO, normalized.autoStreamAudioOnAlarm)
+            .apply()
+    }
+
+    fun stopMonitoring() {
+        val wasRunning = activeRole != DeviceRole.UNSELECTED
+        if (wasRunning) {
+            serviceScope.launch {
+                wearManager.sendMessageToPhone(ProtocolConstants.PATH_CMD_EXIT)
+            }
+        }
+
+        telemetryJob?.cancel()
+        telemetryJob = null
 
         audioRecorder.stop()
         audioPlayer.stopPlayback()
@@ -289,13 +602,24 @@ class BabyMonitorWearService : Service() {
         _latestVideoFrame.value = null
 
         activeAudioChannel?.let { wearManager.closeChannel(it) }
+        activeAudioChannel = null
 
         releaseWakeLock()
         activeRole = DeviceRole.UNSELECTED
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .remove(PREF_ACTIVE_ROLE)
             .apply()
-        _monitoringState.update { it.copy(isRunning = false, isAudioStreaming = false, isVideoStreaming = false) }
+        _monitoringState.update {
+            it.copy(
+                isRunning = false,
+                isAudioStreaming = false,
+                isVideoStreaming = false,
+                isTorchOn = false,
+                currentDb = 0,
+                currentMotionPercent = 0,
+                isRemoteConnected = false
+            )
+        }
 
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

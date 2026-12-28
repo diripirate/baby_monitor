@@ -13,6 +13,8 @@ object ProtocolConstants {
     const val PATH_CMD_EXIT = "/cmd/exit"
     const val PATH_STATUS_TELEMETRY = "/status/telemetry"
     const val PATH_CONFIG_SYNC = "/config/sync"
+    const val PATH_CMD_REQUEST_SYNC = "/cmd/request_sync"
+    const val TELEMETRY_INTERVAL_MS = 1000L
 
     // Channel API Paths (Streaming)
     const val CHANNEL_AUDIO = "/channel/audio_stream"

@@ -14,34 +14,39 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.babymonitor.core.model.MonitoringState
 import com.babymonitor.core.model.MonitoringType
+import com.babymonitor.core.model.RemoteConfig
+import kotlin.math.roundToInt
 
 @Composable
 fun BabyScreen(
     state: MonitoringState,
-    onThresholdChange: (soundDb: Int, motionPercent: Int, type: MonitoringType) -> Unit,
+    onConfigChange: (RemoteConfig) -> Unit,
     onToggleTorch: () -> Unit,
     onSwitchCamera: () -> Unit,
     onExit: () -> Unit
 ) {
-    var isBlackScreenMode by remember { mutableStateOf(false) }
-
-    if (isBlackScreenMode) {
+    if (state.isBlackScreenEnabled) {
         // OLED Black Screen mode: minimal battery usage and zero light in the baby's bedroom
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .clickable { isBlackScreenMode = false },
+                .clickable {
+                    onConfigChange(state.toRemoteConfig().copy(isBlackScreenEnabled = false))
+                },
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "Modo Ahorro Pantalla (Vigilancia activa)\nToca para ver controles",
+                text = "Modo Ahorro Pantalla (Vigilancia activa)\nSe puede configurar desde el dispositivo padre\nToca para ver controles",
                 color = Color.DarkGray,
-                fontSize = 14.sp
+                fontSize = 14.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(24.dp)
             )
         }
         return
@@ -49,7 +54,13 @@ fun BabyScreen(
 
     var soundDb by remember { mutableFloatStateOf(state.soundThresholdDb.toFloat()) }
     var motionPercent by remember { mutableFloatStateOf(state.motionThresholdPercent.toFloat()) }
-    var selectedType by remember { mutableStateOf(state.monitoringType) }
+
+    LaunchedEffect(state.soundThresholdDb) {
+        soundDb = state.soundThresholdDb.toFloat()
+    }
+    LaunchedEffect(state.motionThresholdPercent) {
+        motionPercent = state.motionThresholdPercent.toFloat()
+    }
 
     Column(
         modifier = Modifier
@@ -65,36 +76,88 @@ fun BabyScreen(
         ) {
             Text(
                 text = "Habitación del Bebé",
-                fontSize = 24.sp,
+                fontSize = 22.sp,
                 fontWeight = FontWeight.Bold
             )
-            Badge(containerColor = if (state.isRunning) Color(0xFF4CAF50) else Color.Gray) {
-                Text(if (state.isRunning) "ACTIVO" else "DETENIDO", color = Color.White)
+            Badge(
+                containerColor = when {
+                    !state.isRunning -> Color.Gray
+                    !state.alertsEnabled -> Color(0xFFFFA000)
+                    else -> Color(0xFF4CAF50)
+                }
+            ) {
+                Text(
+                    text = when {
+                        !state.isRunning -> "DETENIDO"
+                        !state.alertsEnabled -> "EN PAUSA"
+                        else -> "ACTIVO"
+                    },
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
             }
         }
 
+        Text(
+            text = "Puedes dejar este móvil en la habitación y cambiar cualquier ajuste desde el reloj.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp)
+        )
+
         Spacer(modifier = Modifier.height(16.dp))
 
-        // Sound level meter
+        // Live sensors card
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text(text = "Nivel de Ruido en directo: ${state.currentDb} dB", fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { (state.currentDb / 100f).coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(10.dp),
-                    color = if (state.currentDb >= soundDb) Color.Red else MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "Umbral alarma: ${soundDb.toInt()} dB",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (state.monitoringType != MonitoringType.MOTION_ONLY) {
+                    Text(
+                        text = "Nivel de Ruido en directo: ${state.currentDb} dB",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { (state.currentDb / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(10.dp),
+                        color = if (state.currentDb >= soundDb) Color.Red else MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "Umbral alarma sonido: ${soundDb.roundToInt()} dB",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (state.monitoringType == MonitoringType.BOTH) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+
+                if (state.monitoringType != MonitoringType.SOUND_ONLY) {
+                    Text(
+                        text = "Movimiento en directo: ${state.currentMotionPercent}%",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { (state.currentMotionPercent / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(10.dp),
+                        color = if (state.currentMotionPercent >= motionPercent) Color.Red else MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = "Umbral alarma movimiento: ${motionPercent.roundToInt()}%",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -106,65 +169,102 @@ fun BabyScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             FilterChip(
-                selected = selectedType == MonitoringType.BOTH,
+                modifier = Modifier.weight(1f),
+                selected = state.monitoringType == MonitoringType.BOTH,
                 onClick = {
-                    selectedType = MonitoringType.BOTH
-                    onThresholdChange(soundDb.toInt(), motionPercent.toInt(), selectedType)
+                    onConfigChange(state.toRemoteConfig().copy(monitoringType = MonitoringType.BOTH))
                 },
-                label = { Text("Sonido + Vídeo") }
+                label = { Text("Audio + Vídeo", fontSize = 12.sp, maxLines = 1) }
             )
             FilterChip(
-                selected = selectedType == MonitoringType.SOUND_ONLY,
+                modifier = Modifier.weight(1f),
+                selected = state.monitoringType == MonitoringType.SOUND_ONLY,
                 onClick = {
-                    selectedType = MonitoringType.SOUND_ONLY
-                    onThresholdChange(soundDb.toInt(), motionPercent.toInt(), selectedType)
+                    onConfigChange(state.toRemoteConfig().copy(monitoringType = MonitoringType.SOUND_ONLY))
                 },
-                label = { Text("Solo Sonido") }
+                label = { Text("Solo Audio", fontSize = 12.sp, maxLines = 1) }
             )
             FilterChip(
-                selected = selectedType == MonitoringType.MOTION_ONLY,
+                modifier = Modifier.weight(1f),
+                selected = state.monitoringType == MonitoringType.MOTION_ONLY,
                 onClick = {
-                    selectedType = MonitoringType.MOTION_ONLY
-                    onThresholdChange(soundDb.toInt(), motionPercent.toInt(), selectedType)
+                    onConfigChange(state.toRemoteConfig().copy(monitoringType = MonitoringType.MOTION_ONLY))
                 },
-                label = { Text("Solo Movimiento") }
+                label = { Text("Solo Vídeo", fontSize = 12.sp, maxLines = 1) }
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Sound Threshold Slider
-        if (selectedType != MonitoringType.MOTION_ONLY) {
-            Text(text = "Sensibilidad de Sonido: ${soundDb.toInt()} dB", modifier = Modifier.align(Alignment.Start))
+        if (state.monitoringType != MonitoringType.MOTION_ONLY) {
+            Text(
+                text = "Umbral de Sonido: ${soundDb.roundToInt()} dB",
+                modifier = Modifier.align(Alignment.Start)
+            )
             Slider(
                 value = soundDb,
-                onValueChange = {
-                    soundDb = it
-                    onThresholdChange(soundDb.toInt(), motionPercent.toInt(), selectedType)
+                onValueChange = { soundDb = it },
+                onValueChangeFinished = {
+                    onConfigChange(state.toRemoteConfig().copy(soundThresholdDb = soundDb.roundToInt()))
                 },
-                valueRange = 40f..90f,
-                steps = 10
-            )
-        }
-
-        // Motion Threshold Slider
-        if (selectedType != MonitoringType.SOUND_ONLY) {
-            Text(text = "Sensibilidad de Movimiento: ${motionPercent.toInt()}%", modifier = Modifier.align(Alignment.Start))
-            Slider(
-                value = motionPercent,
-                onValueChange = {
-                    motionPercent = it
-                    onThresholdChange(soundDb.toInt(), motionPercent.toInt(), selectedType)
-                },
-                valueRange = 5f..50f,
+                valueRange = RemoteConfig.MIN_SOUND_THRESHOLD_DB.toFloat()..RemoteConfig.MAX_SOUND_THRESHOLD_DB.toFloat(),
                 steps = 9
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        // Motion Threshold Slider
+        if (state.monitoringType != MonitoringType.SOUND_ONLY) {
+            Text(
+                text = "Umbral de Movimiento: ${motionPercent.roundToInt()}%",
+                modifier = Modifier.align(Alignment.Start)
+            )
+            Slider(
+                value = motionPercent,
+                onValueChange = { motionPercent = it },
+                onValueChangeFinished = {
+                    onConfigChange(state.toRemoteConfig().copy(motionThresholdPercent = motionPercent.roundToInt()))
+                },
+                valueRange = RemoteConfig.MIN_MOTION_THRESHOLD_PERCENT.toFloat()..RemoteConfig.MAX_MOTION_THRESHOLD_PERCENT.toFloat(),
+                steps = 8
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Alerts & Auto-Audio Toggles
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = "Alertas activas", fontWeight = FontWeight.Medium)
+            Switch(
+                checked = state.alertsEnabled,
+                onCheckedChange = { enabled ->
+                    onConfigChange(state.toRemoteConfig().copy(alertsEnabled = enabled))
+                }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = "Auto-audio al detectar ruido", fontWeight = FontWeight.Medium)
+            Switch(
+                checked = state.autoStreamAudioOnAlarm,
+                onCheckedChange = { enabled ->
+                    onConfigChange(state.toRemoteConfig().copy(autoStreamAudioOnAlarm = enabled))
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Quick Controls: Torch & Camera Switch
         Row(
@@ -191,7 +291,9 @@ fun BabyScreen(
 
         // Black Screen Mode Button
         OutlinedButton(
-            onClick = { isBlackScreenMode = true },
+            onClick = {
+                onConfigChange(state.toRemoteConfig().copy(isBlackScreenEnabled = true))
+            },
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(imageVector = Icons.Default.NightlightRound, contentDescription = null)

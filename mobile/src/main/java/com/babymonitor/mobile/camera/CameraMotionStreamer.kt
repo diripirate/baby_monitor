@@ -37,12 +37,12 @@ class CameraMotionStreamer(
     private var imageAnalysis: ImageAnalysis? = null
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
-    var isBackCamera = true
-    var isTorchEnabled = false
+    @Volatile var isBackCamera = true
+    @Volatile var isTorchEnabled = false
         private set
-    var isMotionDetectionActive = true
-    var isVideoStreaming = false
-    private var streamingOutputStream: OutputStream? = null
+    @Volatile var isMotionDetectionActive = true
+    @Volatile var isVideoStreaming = false
+    @Volatile private var streamingOutputStream: OutputStream? = null
 
     private var lastFrameTime = 0L
     private val frameIntervalMs = 120L // ~8 fps for Wear OS streaming
@@ -201,6 +201,9 @@ class CameraMotionStreamer(
 
     fun switchCamera(lifecycleOwner: LifecycleOwner) {
         isBackCamera = !isBackCamera
+        if (!isBackCamera) {
+            isTorchEnabled = false
+        }
         bindCameraUseCases(lifecycleOwner)
     }
 
@@ -219,6 +222,7 @@ class CameraMotionStreamer(
 
     fun stop() {
         try {
+            isTorchEnabled = false
             setTorch(false)
             cameraProvider?.unbindAll()
             cameraExecutor.shutdown()
